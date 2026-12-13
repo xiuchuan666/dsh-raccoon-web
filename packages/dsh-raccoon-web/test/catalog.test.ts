@@ -224,17 +224,56 @@ describe("积分", () => {
   });
 
   it("PT-6: 昨天到账的不算今天", async () => {
-    const bills = [{ bizType: "daily_grant", amount: 100, at: "2026-11-05T00:30:00Z", raw: {} }];
+    const bills = [
+      { bizType: "daily_grant", amount: 100, at: "2026-11-05T00:30:00Z", createdAt: "2026-11-05T00:30:00Z", raw: {} },
+    ];
     assert.equal(todayGranted(bills, new Date("2026-11-06T02:00:00Z")), undefined);
   });
 
-  it("PT-7: 流水接口打的是 /points/v2/bills 且带 type=all", async () => {
+  it("PT-7: 流水接口打的是 /points/v2/bills，type 可显式指定", async () => {
     const fetchImpl = fakeFetch(json(200, { code: 0, data: { items: [] } }));
     await fetchBills("t", fetchImpl, 20);
     const call = fetchImpl.calls[0]!;
     assert.ok(call.url.startsWith("https://xiaohuanxiong.com/api/web/points/v2/bills?"));
     assert.ok(call.url.includes("paging.limit=20"));
     assert.ok(call.url.includes("type=all"));
+  });
+
+  it("PT-9: type=income 能指定（签到判定必须走这条，E-041）", async () => {
+    const fetchImpl = fakeFetch(json(200, { code: 0, data: { items: [] } }));
+    await fetchBills("t", fetchImpl, 20, "income");
+    assert.ok(fetchImpl.calls[0]!.url.includes("type=income"));
+  });
+
+  it("PT-10: grant_at 被归一化到零点，不能用它判「今天到账」（E-041）", () => {
+    // 真实数据：11-12 那条 daily_grant 的 grant_at 是 11-12T00:00，
+    // created_at 是 11-12T23:59:59。若按 grant_at 判，只要账期落在"今天"
+    // 就恒真 —— 「今天没发」会被误读成「今天已发」。
+    const bills = [
+      {
+        bizType: "daily_grant",
+        amount: 300,
+        at: "2026-11-12T00:00:00+08:00",
+        createdAt: "2026-11-12T23:59:59+08:00",
+        raw: {},
+      },
+    ];
+    assert.equal(todayGranted(bills, new Date("2026-11-13T10:00:00+08:00")), undefined);
+    assert.notEqual(todayGranted(bills, new Date("2026-11-12T23:00:00+08:00")), undefined);
+  });
+
+  it("PT-11: created_at 才是发放时刻，跨零点归到正确的那天", () => {
+    const bills = [
+      {
+        bizType: "daily_grant",
+        amount: 300,
+        at: "2026-11-13T00:00:00+08:00",
+        createdAt: "2026-11-13T09:41:16+08:00",
+        raw: {},
+      },
+    ];
+    assert.notEqual(todayGranted(bills, new Date("2026-11-13T10:00:00+08:00")), undefined);
+    assert.equal(todayGranted(bills, new Date("2026-11-14T00:30:00+08:00")), undefined);
   });
 
   it("PT-8: 流水接口返回 HTML → 不崩，返回空数组", async () => {

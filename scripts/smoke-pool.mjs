@@ -73,6 +73,7 @@ function whoOf(headers) {
   if (token === TOKEN_A) return "A";
   if (token === TOKEN_B) return "B";
   if (token === TOKEN_DEAD) return "DEAD";
+  if (token === TOKEN_C) return "C";
   return "?";
 }
 
@@ -113,6 +114,16 @@ let grantCalls = 0;
 let killA = false;
 /** 每次签到写请求打的是哪个号。用来断言"已签的号没有白打一次写请求"。 */
 const grantWho = [];
+/**
+ * 这个号今天的发放真的落到流水里了。
+ *
+ * E-041 之后"到没到账"只认 `type=income` 流水，所以夹具必须能表达
+ * "写请求成功了 → 下一轮流水里才出现那一条"。恒回固定账单会让
+ * `landed` 永远判错（这也是早先那条 "B 没签 → granted" 一直红的真因）。
+ */
+const grantedToday = new Set();
+/** 「代启动官方客户端」被调了几次、用的什么路径（第 12 段）。 */
+const clientLaunches = [];
 /** 换码端点被调了几次（浏览器 loopback 段用）。 */
 let exchangeCalls = 0;
 
@@ -136,10 +147,13 @@ const fetchImpl = async (input, init = {}) => {
     return json(200, { code: 0, data: { available_points: 1_000, reward_points: 900, daily_points: daily } });
   }
   if (url.includes("/v2/bills")) {
-    // A 今天已经签过；B 没签。
+    // A 今天已经签过；B 要等它的 grant 写请求成功之后流水里才会出现 —— 这才是
+    // 真实上游的行为（E-041：到没到账只认 `type=income` 流水里的 `created_at`）。
+    // 早先这里对 B 恒回空数组，于是 `actionPoolCheckin()` 的回查永远判"未到账"，
+    // 冒烟里那条 "B 没签 → granted" 就一直失败 —— 是夹具没跟上代码，不是产品错。
     const items =
-      who === "A"
-        ? [{ biz_type: "daily_grant", points: 100, grant_at: `${TODAY}T00:05:00+08:00` }]
+      who === "A" || grantedToday.has(who)
+        ? [{ biz_type: "daily_grant", points: who === "B" ? 300 : 100, created_at: `${TODAY}T09:00:00+08:00`, grant_at: `${TODAY}T00:00:00+08:00` }]
         : [];
     return json(200, { code: 0, data: { items } });
   }
@@ -158,6 +172,8 @@ const fetchImpl = async (input, init = {}) => {
     if (who === "DEAD") {
       return json(401, { code: 200003, message: "authorization_verify_error", details: "authorization verify failed" });
     }
+    // 写成功 → 这个号今天的流水里才会有 daily_grant（下一轮查询才看得见）。
+    grantedToday.add(who);
     return json(200, { code: 0, message: "success", data: { granted: true, popup: null } });
   }
   return json(404, { code: 404, message: "not found" });
@@ -296,6 +312,14 @@ const host = new RaccoonHost({
   fetchImpl,
   now: Date.now,
   desktopHome: home,
+  // 代启动客户端那条链路（第 12 段）**不能真的弹窗**：假 finder + 假 launcher +
+  // 零延时 sleep，把"等客户端起来 4 秒 + 轮询 18 次"压成瞬时。
+  findClientImpl: () => ({ path: "C:\\fake\\商汤小浣熊.exe", why: "冒烟替身" }),
+  launchClientImpl: (path) => {
+    clientLaunches.push(path);
+    return { ok: true, pid: 999, path, strippedEnv: ["ELECTRON_RUN_AS_NODE"] };
+  },
+  sleepImpl: () => Promise.resolve(),
 });
 
 const poolOf = (result) => result?.pool;
@@ -615,7 +639,42 @@ check("剩 3 个", poolOf(removed)?.total === 3, `${poolOf(removed)?.total}`);
 const missing = await act("pool-remove", { id: "nope" });
 check("移除不存在的 id → ok:false", missing.ok === false, missing.error);
 
-console.log("\n== 11. 卸载 ==");
+console.log("\n== 11. 代启动客户端签到（E-042）==");
+// 这一段的语义：每日 300 分只有官方客户端自己启动时才发得下来，所以「签到」
+// 能做的只有"帮用户把那个程序打开一次"，然后回查流水确认谁真到账了。
+// 假网关里 A 一直有今天的发放、B 在第 7 段已经发过、C（浏览器加的）没有 ——
+// 于是这一轮该启动一次客户端，C 如实报"不是客户端当前登录的号"。
+const launchesBefore = clientLaunches.length;
+const clientCheckin = await act("pool-checkin-client");
+check("代启动签到动作成功", clientCheckin.ok === true, clientCheckin.error);
+check("launched 为真", clientCheckin.launched === true, String(clientCheckin.launched));
+check("只启动了一次", clientLaunches.length - launchesBefore === 1, `${clientLaunches.length - launchesBefore} 次`);
+check("用的是 finder 给的路径", clientLaunches.at(-1) === "C:\\fake\\商汤小浣熊.exe", String(clientLaunches.at(-1)));
+const cRows = clientCheckin.results ?? [];
+check("每个目标号都有一行", cRows.length === 3, `${cRows.length}`);
+check("A 已到账 → granted", cRows.find((r) => r.id === "6e415868f0d0100a")?.result === "granted", String(cRows.find((r) => r.id === "6e415868f0d0100a")?.result));
+check("B 已到账 → granted", cRows.find((r) => r.id === "e19de1ab797f0b40")?.result === "granted", String(cRows.find((r) => r.id === "e19de1ab797f0b40")?.result));
+const cRow = cRows.find((r) => r.id === poolAccountId("pu-account-c"));
+check("C（非客户端账号）→ missing", cRow?.result === "missing", String(cRow?.result));
+check(
+  "C 的说明指向「要在客户端里登录一次」",
+  String(cRow?.message).includes("客户端") && String(cRow?.message).includes("登录"),
+  String(cRow?.message),
+);
+check("client.path 回传了实际用的路径", String(clientCheckin.client?.path).includes("商汤小浣熊.exe"), String(clientCheckin.client?.path));
+check("没有失败提示（找不到/启动失败才该有 note）", clientCheckin.client?.note === undefined, String(clientCheckin.client?.note));
+check("代启动签到**不**打 grant 写请求（它只启动客户端 + 查流水）", grantWho.filter((w) => w === "C").length === 0, grantWho.join(","));
+
+// 全部到账时不该再弹一次客户端。
+grantedToday.add("C");
+const launchesBefore2 = clientLaunches.length;
+const allLanded = await act("pool-checkin-client");
+check("全部到账 → 仍然 ok", allLanded.ok === true, allLanded.error);
+check("全部到账 → 没有启动客户端", clientLaunches.length === launchesBefore2, `${clientLaunches.length - launchesBefore2} 次`);
+check("全部到账 → launched 为假", allLanded.launched === false, String(allLanded.launched));
+check("全部到账 → 三行都是 granted", (allLanded.results ?? []).every((r) => r.result === "granted"), JSON.stringify(allLanded.results));
+
+console.log("\n== 12. 卸载 ==");
 host.dispose();
 check("全部 registration 都已注销", registered.every((r) => r.disposed), `${registered.length} 个`);
 

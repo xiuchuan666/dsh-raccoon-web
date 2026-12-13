@@ -20,4 +20,4 @@
 export const VERSION = "0.2.1";
 
 /** 构建标记。改 client.js 时同步改。 */
-export const BUILD = "2026-11-12T02:05";
+export const BUILD = "2026-11-14T09:45";

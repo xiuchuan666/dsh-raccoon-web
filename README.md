@@ -23,7 +23,7 @@
 | 冒烟测试 | ✅ `smoke-host` + `smoke-provider` + `smoke-pool` + `smoke-client-apply` + `smoke-desktop-auth` + `smoke-chat-live` |
 | 真宿主加载 | ✅ 已链入 `~/.dsh/profiles/desktop`，构建即热更 |
 | 桌面端凭据登录 | ✅ **实测通过**：`login.source:"desktop"`、6 模型、首字节 1637ms |
-| 账号池 / 自动换号 / 一键签到 | ✅ 已实机跑通（导入、测试、勾选、开关、诊断第 14 行）；签到 `granted:true` 分支待次日零点 |
+| 账号池 / 自动换号 / 一键签到 | ✅ 已实机跑通（导入、测试、勾选、开关、诊断第 14 行）；签到判定已改「以流水为准」（E-041），`granted:true` 分支仍未见过 |
 | 两个扫码入口隔离 | ✅ 靠 `login.mode` 认领（修掉池区显示主登录二维码的串台） |
 | 扫码登录（Web auth） | ❌ **上游已下线**：`/login/mp` 恒 404（E-040），改用浏览器登录 |
 | 浏览器 loopback 加号 | 🟡 起服务 / URL / 三条护栏 / 换码错误分支已实测；**"真的登进去"待用户点一次** |
@@ -72,8 +72,9 @@ npm run revive      # 让运行中的 DSH 立刻用上新构建
 3. **自己实现二维码编码器。** 不引 `qrcode` 依赖 —— 插件跑在宿主进程里，多一个依赖就多一处可能跟 Electron 版本打架。byte 模式 + 纠错 M + 版本 1–10 足够（实测两种码分别 139 / 149 字节，都落在版本 8）。已用 OpenCV 双检测器做过 12 个容量边界 + 40 次 fuzz 验证。
 4. **思考通道走 `extra_body.thinking`。** 包装 `openAICompletionsApi()`，在 `onPayload` 里注入 `extra_body`，思考内容由 pi-ai 原生解析 `delta.reasoning_content`（[ADR-0007](docs/02-design/adr/0007-wrap-openai-completions-api.md)）。实测关掉思考后仍有少量 reasoning 回吐，UI 容忍。
 5. **账号池是"并列的第二身份来源"，不是替换。** 每个成员显式勾选才会被拿去发请求，空池绝不退化成"全部账号"；每个账号有独立稳定的 `X-Client-Device-ID`（[ADR-0010](docs/02-design/adr/0010-account-pool.md)）。**"独立环境"指的是设备标识隔离，不是指纹伪造，也不承诺防封** —— 任何插件都做不到那个。
-6. **签到只做"领取本来属于这个账号的当日积分"。** 用官方桌面端自己的接口 `POST /api/web/desktop/v1/login/points/grant`（E-036），先查后写、单个失败不中断、**与自动换号开关解耦**（关掉自动换号仍能签到）。不做多账号轮询刷分，不做任何绕过额度的动作。
+6. **签到只做"领取本来属于这个账号的当日积分"，且**判定以流水为准**。** 用官方桌面端自己的接口 `POST /api/web/desktop/v1/login/points/grant`（E-036），先查后写、写完回查、单个失败不中断、**与自动换号开关解耦**（关掉自动换号仍能签到）。**判据是 `GET /api/web/points/v2/bills?type=income` 里当天有没有 `daily_grant`，且看 `created_at` 而不是 `grant_at`**（E-041）—— 上游的 `granted:false` 是双义的，既可能"今天已领"也可能"本次没发"，拿它单独判会把"没发"显示成"已签"。三态输出：`already`（今日已签）/ `granted`（已签到）/ `missing`（今日未发放，橙色，提示去官方客户端登录一次）。不做多账号轮询刷分，不做任何绕过额度的动作。
    > 这条推翻过早期判断"绝不替用户领每日积分"。推翻理由：那个接口就是官方客户端的领取动作、幂等、无副作用，且积分属于账号本人；当初的顾虑是"重放 `setting_info` 骗发放"，与调用官方接口不是一回事。
+   > 2026-11-13 又修正一次：早先把 `granted:false` 当"今日已领"，导致用户看到绿字「今日已签」而积分一分没到（E-041）。
 
 ---
 

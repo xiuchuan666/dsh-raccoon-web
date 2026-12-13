@@ -327,16 +327,20 @@ POST /plugins/dsh-raccoon-web/action?action=pool-checkin
 `before` / `after` 两个数字要额外打两次 `balance`，而签到之后本来就会统一刷新一次余额读数，
 再多打一轮纯属浪费。**这是有意的减法，不是漏做。**
 
-`result` 三值：
+`result` **四值**（2026-11-13 由三值改成四值，见 E-041）：
 
-| 值 | 条件 | UI 文案（zh） |
-| --- | --- | --- |
-| `already` | `todayGranted(bills)` 命中，或 `grantDaily` 返回 `granted:false` | 今日已签 |
-| `granted` | `grantDaily` 返回 `granted:true` | 已签到 |
-| `error` | 抛错 | 签到失败 · 上游原文第一行 |
+| 值 | 条件 | UI 文案（zh） | 要不要用户动手 |
+| --- | --- | --- | --- |
+| `already` | `todayGranted(bills)` 命中（`type=income` 里已有当天 `daily_grant`） | 今日已签（绿） | 不用，真的到账了 |
+| `granted` | `grantDaily` 之后**回查流水**看到了当天 `daily_grant` | 已签到（绿） | 不用 |
+| `missing` | `granted:false` **且回查流水没有**当天记录 | 今日未发放（橙） | 要：点「打开客户端签到」 |
+| `error` | 抛错 | 签到失败 · 上游原文第一行 | 看 message |
 
-**顺序**：先 `fetchBills` 判今日是否已领；已领直接标 `already`，**不发写请求**。再 `grantDaily`。
-领到之后顺手 `fetchBalance` 刷新这个号的 `poolQuota`（下次选号排序用）。
+**为什么必须回查流水才能定案**：`granted:false` 是双义的（E-041 实证）——既可能是"今天已领"，也可能是"本次不满足发放条件"，只看这一个字段无法区分。写成 `grant.granted ? "granted" : "already"` 会把"今天一次都没领"误报成"今天已签"，这正是用户 m09057 报的"显示已签到但实际未入账"。实现里 `landed === undefined`（回查本身失败）时回落 `grant.granted ? "granted" : "missing"` 并注明「流水回查失败，按接口结果展示」。
+
+**顺序**：先 `fetchBills(…, "income")` 判今日是否已领；已领直接标 `already`，**不发写请求**。再 `grantDaily`。**再回查一次 income 流水**定案。最后 `fetchBalance` 刷新这个号的 `poolQuota`（下次选号排序用）。
+
+**为什么流水必须 `type=income`**：`type=all` / `type=expense` 的首页 100 条会被对话扣分（-1 分/条）挤满，`daily_grant` 被推到分页之后，据此判断"从来没领过"是完全错误的结论（E-041 实证 100/100 全是 `biz_type:"desktop"`）。合法取值只有 `all` / `expense` / `income`。
 
 **单个失败不中断。** 用 `for...of` + 每行 try/catch，不用 `Promise.all`（并发打 5 个号会更容易触发风控）。
 
@@ -350,11 +354,56 @@ POST /plugins/dsh-raccoon-web/action?action=pool-checkin
 
 **与 `poolEnabled` 无关。** 关着也能签。
 
+### 4.3 `action=pool-checkin-client` —— 代启动官方客户端领取（2026-11-14，E-042）
+
+```
+POST /plugins/dsh-raccoon-web/action?action=pool-checkin-client
+→ {
+    ok: true,
+    launched: boolean,                 // 这次有没有真的把客户端拉起来
+    client: { path: string, launched: boolean, note?: string },
+    pool: { … },
+    results: [{ id, result: "granted" | "missing" | "error", message? }, …]
+  }
+```
+
+**为什么需要第二个签到动作。** E-042 实证：`POST /api/web/desktop/v1/login/points/grant` 在纯 HTTP 下永远返回 `granted:false`，而官方客户端启动后 **4~19 秒**流水必多一条 `daily_grant 300`（三次对齐：+7s / +19s / +4s）。asar 里 `ApiClient.createHeaders()` 全文只有 `Authorization` + 三个可选 `x-client-*` 头，没有任何签名机制 —— **请求本身没有我们没复制的成分**，差别只在上游按安装/会话维度的服务端状态。所以唯一不越界的路径是：**让用户已经装好的那个程序自己去领**。
+
+**三条边界（写进 `protocol/desktop-client.ts` 的文件头）**：
+
+1. **不写任何官方文件。** 改 `~/.office-raccoon/agent/config/auth.json` 是 ADR-0008 明令的只读边界（2026-11-14 做过实验并完整回滚，未做成功能）。
+2. **只在用户显式点击时启动。** 拉起一个带窗口的桌面程序必须是用户主动动作，不做后台自动拉起、不做定时任务。
+3. **找不到就明说。** `exeCandidates()` 只探固定几个安装位置，不扫全盘。
+
+**执行顺序**：
+
+1. `checkinClientTargets()` 收集目标：池里全部账号（按 token 去重）+ `activeToken()`（id 固定为 `"current"`）。
+2. `pollCheckinLanding(targets, landed, 1)` —— **先查谁今天已经到账**。任一号已到账就不启动客户端（`launched: false`，`client.note` 留空）。这是"已到账就别白弹一个窗口"。
+3. 还有号没到账才 `launchClientImpl(found.path)`；失败写 `client.note = "启动小浣熊客户端失败：…"` 并记日志 `pool/client-launch-failed`。
+4. 成功则 `sleepImpl(CLIENT_STARTUP_GRACE_MS /* 4s */)`，然后 `pollCheckinLanding(targets, landed, CLIENT_GRANT_WAIT_MS / CLIENT_GRANT_POLL_MS /* 45s / 2.5s = 18 轮 */)`。
+5. 定案：到账 → `granted`；没到账且 `target.kind === "current"` → `missing` +「客户端已启动但流水里仍没有今天的发放，请稍后重试。」；非 `current` → `missing` +「这个号不是客户端当前登录的账号；要它到账得在官方客户端里登录一次。」
+
+**结果里只有 `granted` / `missing` / `error`，没有 `already`。** 第 2 步已把到账的挑出来了，到这一步还叫 `already` 只会让界面文案混乱。
+
+**三个可注入点**（只给冒烟/单测用，默认走真实实现）：
+
+```ts
+findClientImpl?: () => DesktopClientPath | undefined;
+launchClientImpl?: (path: string) => LaunchResult;
+sleepImpl?: (ms: number) => Promise<void>;
+```
+
+**`ELECTRON_RUN_AS_NODE` 必须清掉。** DSH 宿主把它设成 `1`，不清的话 Electron exe 会退化成 Node 解释器、静默退出。`clientEnv()` 做**大小写不敏感**删除（Windows 上 `Path`/`PATH` 大小写变体是常态），且不改入参。
+
+**客户端已在跑时这次 spawn 会立刻退出**（`requestSingleInstanceLock` 失败 → `app.exit(0)`，不弹提示不写日志）—— 这是正常行为，不是失败。反过来也说明：**用户手动开着的客户端同样能触发发放**，我们这个按钮只是替他省掉双击那一步。
+
+**为什么不能批量刷。** 一个客户端进程只认它自己 `auth.json` 里的那个账号，`BOX_AGENT_CONFIG_DIR` 指到临时目录也改不动（实测 `ready` 行仍是 `~/.office-raccoon`）。所以这个动作对号池里的**非客户端账号**无能为力，只能如实告知。
+
 ---
 
 ## 5. HTTP 动作清单（按 `runAction()` 实现回填）
 
-新增八个 action（全部 POST + loopback，走既有 `routes.ts` 的检查）：
+新增九个 action（全部 POST + loopback，走既有 `routes.ts` 的检查）：
 
 | action | body | 作用 |
 | --- | --- | --- |
@@ -364,7 +413,8 @@ POST /plugins/dsh-raccoon-web/action?action=pool-checkin
 | `pool-import-desktop` | — | 把 `readDesktopAuth()` 读到的凭据加进池（只读，不复制文件） |
 | `pool-toggle` | `{ id, enabled }` | 勾选/取消勾选；写盘失败**回滚内存** |
 | `pool-remove` | `{ id }` | 删一行，同时 `poolQuota.delete(id)` |
-| `pool-checkin` | — | 一键签到，遍历**全部**账号（含未启用） |
+| `pool-checkin` | — | 一键签到，遍历**全部**账号（含未启用）；只读判定 + 幂等写 + 回查流水定案 |
+| `pool-checkin-client` | — | **代启动官方客户端领取（E-042）**：先查谁已到账（已到账就不启动），没到账才 spawn 客户端并轮询 45 秒 |
 | `pool-test` | `{ id }` | 打一次 `model_catalog` 验证凭据，写回 measure |
 
 **为什么加号有两条路，且 loopback 是主路线。** 2026-11-12 实测 `GET /login/mp?code=...` 对任何 UA 都返回 404（E-040），Web auth 扫码链路在服务端侧已经断了 —— 用户微信扫完点确认，手机上看到的是「二维码已过期或已被使用」，而 `login_with_qrcode_code` 对任何 body 都恒回 `pending`，我们**没有任何信号**能分辨"码有效但没人扫"与"码根本不存在"。官方桌面端自己换账号也不用扫码：它打开浏览器到 `/authorize`，用户在浏览器里正常登录，完成后重定向到客户端在本机起的一次性回调服务。那条路的两个端点都实测可用（`/authorize` → 200；`login_with_authorization_code` 对假 code → `400 code=200035`，真的在校验）。详见 ADR-0012 与 `protocol/loopback.ts` 的文件头。
@@ -500,7 +550,7 @@ export interface StatusPool {
 | `src/host/login-flow.ts` | `LoginMode = "primary" \| "pool"`；`start(mode)`；`onReady(token, mode)`；池模式不写 `token.json` |
 | `src/host/publish.ts` | `PublishInput.deviceId?`；`PublishAccountResolver`；`sync()` 第三参；指纹加 `dev:<deviceId>` |
 | `src/host/status.ts` | `StatusPool` / `StatusPoolAccount` / `poolLine()`；诊断第 14 行 |
-| `src/host/index.ts` | 三个私有字段 + 八个 action + `addPoolAccount()` / `resolvePoolAccount()` / `activeToken()` / `activeDeviceId()` / `recordMeasure()` / `poolSnapshot()`；`syncPublisher()` 重写成每次重建名册；`sessionIdForPublish()` 按池成员取 principal |
+| `src/host/index.ts` | 三个私有字段 + 九个 action + `addPoolAccount()` / `resolvePoolAccount()` / `activeToken()` / `activeDeviceId()` / `recordMeasure()` / `poolSnapshot()`；`syncPublisher()` 重写成每次重建名册；`sessionIdForPublish()` 按池成员取 principal |
 | `src/provider/roster.ts` | `RosterOptions.deviceId`；`toDescriptor()` 注入 `x-client-device-id` |
 | `src/provider/api.ts` | `LooseOptions.onResponse`；`createRaccoonApi(effortOf, onStatus)` |
 | `src/provider/adapter.ts` | `AdapterOptions.resolveAccount?` / `onResponse?`；`resolveKey()` 统一取 key |

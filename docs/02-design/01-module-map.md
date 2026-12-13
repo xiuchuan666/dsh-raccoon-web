@@ -313,14 +313,21 @@ export interface RaccoonBalance { available?, permanent?, daily?, raw }
 export interface RaccoonBill { bizType, amount?, at?, raw }
 
 export function fetchBalance(token, fetchImpl?): Promise<RaccoonBalance>;
-export function fetchBills(token, fetchImpl?, limit?): Promise<RaccoonBill[]>;
+export type BillType = "all" | "income" | "expense";
+export function fetchBills(token, fetchImpl?, limit?, type?): Promise<RaccoonBill[]>;
 export function raccoonDay(input: string | number | Date): string;   // Asia/Shanghai
 export function todayGranted(bills: RaccoonBill[], now?: number): boolean;
+export function grantDaily(token, fetchImpl?): Promise<GrantResult>; // POST，写
 ```
 
 余额字段候选顺序：`available_points` → `availablePoints` → `total_chargeable_points` → `total` → `balance` → `points`。
 
-**只读，不实现任何领取**。每日积分是"当天首次带登录态打开网页时发放"，重放 `setting_info` 能触发，但那等于未经用户同意改变账号状态。
+**读接口之外还有一个写接口**：`grantDaily()` 打 `POST /api/web/desktop/v1/login/points/grant`（E-036），号池的「一键签到」用它。它是**账号本人**的当日积分领取，不是改状态；批量的前提是"先查后写、写完回查"。
+
+**判定必须走流水（E-041）**：`granted:false` 是双义的（今日已领 / 本次不满足条件），单看字段会把"没发"显示成"已签"。所以：
+
+- `fetchBills()` 的 `type` 只能是 `all` / `income` / `expense`（其它值 400）。签到判定**必须** `type="income"` —— `type=all` 一天能有一百条对话扣分，发放记录被挤到翻页之后。
+- `todayGranted()` 判 `createdAt`（真实发放时刻，如 `09:41:16+08:00`），**不能**判 `at`（来自 `grant_at`，恒为当天 `00:00:00+08:00` 的账期零点，永远命中"今天"）。
 
 ---
 

@@ -829,7 +829,7 @@ POST /api/web/auth/v1/login_with_authorization_code { authorization_code: code }
 | --- | --- | --- | --- |
 | **E-018** | 图片必须 base64 data URL，还是也接受 https URL | **两种都支持**。裸 base64（不带 `data:` 前缀）会被当成 URL 去下载 → 必须带前缀。`image download failed` 是服务端下载失败，不是"不支持 URL" | [E-018](./05-empirical-findings.md) |
 | **E-019** | `413` 的确切阈值（曾猜 10 MB？含 base64 膨胀？） | **约 3.0001 MiB（3,145,650 ± 50 字节）**，3,145,600 通 / 3,145,700 拒。**返回 400 不是 413** —— 按 413 做分支是死代码 | [E-019](./05-empirical-findings.md) |
-| **E-036** | SSE error 帧的真实形状 / 签到接口 | `POST /api/web/desktop/v1/login/points/grant`（无 body），幂等，`granted:false` = 今日已领 | [E-036](./05-empirical-findings.md) |
+| **E-036** | SSE error 帧的真实形状 / 签到接口 | `POST /api/web/desktop/v1/login/points/grant`（无 body），幂等。**`granted:false` ≠ 今日已领**（E-041 更正）：它是双义的，必须回查 `type=income` 流水 | [E-036](./05-empirical-findings.md) / [E-041](./05-empirical-findings.md) |
 | **E-037** | token 刷新（body 字段名 / 版本号是否校验） | 端点存在、字段名是 `token`、格式校验猜不出；**且 refresh 会 rotate，一 rotate 就把官方客户端踢下线 → 本项目不做自动续期** | [E-037](./05-empirical-findings.md) |
 | **E-038** | `x-raccoon-session-id` 到底影响什么 / 设备身份头 | `X-Client-Device-ID` 是唯一设备身份头；带不带对 `balance` 与 `model_catalog` 都 200 且结果一致 | [E-038](./05-empirical-findings.md) |
 | **E-039** | 桌面端凭据过期后客户端怎么续（我们能否搭车） | 真实倍率看 `billing_effective_multiplier`（`billing_multiplier` 是标价）；免费模型的 `end_at` 不是判据 | [E-039](./05-empirical-findings.md) |

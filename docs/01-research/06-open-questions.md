@@ -205,13 +205,13 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 
 ---
 
-## Q9 · 每日积分到底怎么触发（**已解：有签到接口，E-036**）
+## Q9 · 每日积分到底怎么触发（**已解：有签到接口，E-036 / E-041**）
 
-**结论（E-036）**：`POST /api/web/desktop/v1/login/points/grant`（**无 body**）就是官方客户端的领取动作。幂等 —— 连续两次都是 200 `{"code":0,"message":"success","data":{"granted":false,"popup":null}}`，`granted:false` 表示今日已领。asar 原文里官方判 `0 === n.code && n.data?.granted` 才弹 `SHOW_POINT_GRANT_POPUPS`。
+**结论（E-036 + E-041）**：`POST /api/web/desktop/v1/login/points/grant`（**无 body**）就是官方客户端的领取动作。但 **`granted:false` 不能当作"今日已领"**（E-041 更正）——它同时可能表示"本次不满足发放条件"，两者无法区分。真正的判据是流水：`GET /api/web/points/v2/bills?type=income` 里当天有没有 `daily_grant`，且必须看 `created_at`（真实发放时刻）而不是 `grant_at`（账期零点，恒为当天 00:00）。
 
-**当前实现**：`src/protocol/points.ts` 的 `grantDaily()` + 号池的「一键签到」（`pool-checkin`）。**先查后写**（先看 `bills` 里今天有没有 `daily_grant`），单个账号失败不中断，**与自动换号开关无关**。
+**当前实现**：`src/protocol/points.ts` 的 `grantDaily()` + `fetchBills(..., type="income")` + `todayGranted()`（判 `created_at`）；号池的「一键签到」（`pool-checkin`）**先查后写、写完回查**，三态输出 `already`（今日已签）/ `granted`（已签到）/ `missing`（今日未发放，橙色 + 提示需在官方客户端登录一次）。单个账号失败不中断，与自动换号开关无关。
 
-**仍未实测**：真的领到的那一次（`granted:true`）。当日已领，要等次日北京零点后。这是"没验过的分支"，不是"不知道接口在哪"。
+**仍未实测**：`granted:true` 那次到底长什么样（`popup` 字段的真实结构）。已知发放确实发生过（`type=income` 里有 10 条 `daily_grant`），但那几次都是官方客户端触发的，我们从没在 API 侧见过 `true`。
 
 ### 原始记录（保留）
 

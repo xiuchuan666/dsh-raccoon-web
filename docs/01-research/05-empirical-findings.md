@@ -610,9 +610,9 @@ POST /api/web/desktop/v1/login/points/grant
 结论：
 
 1. `points.ts` 文件头那句「浣熊没有独立的签到接口，每日积分是当天首次带登录态访问网页时由服务端发放的」**是错的**，已按本条修正。
-2. `granted: false` 表示**今日已领**（当天早些时候官方客户端启动时已经领过），不是失败。
+2. `granted: false` 表示**今日已领**（当天早些时候官方客户端启动时已经领过），不是失败。 —— ⚠️ **此条已被 [E-041](#e-041--grantedfalse-不等于今日已领签到判定必须以-typeincome-流水为准2026-11-13-实测) 更正**：`granted:false` 是双义的，"今日已领"与"本次不满足发放条件"无法区分，必须回查 `type=income` 流水定案。
 3. 接口**幂等**：重复打不会报错、不会重复发放。但"上游恰好幂等"不等于契约，批量签到仍然先查 `bills` 再决定要不要写。
-4. 签到状态**不需要额外端点**：`granted` 就是判据；本地另有一条 `todayGranted(bills)` 从 `biz_type === "daily_grant"` 的流水里判。
+4. 签到状态**不需要额外端点**：`granted` 就是判据；本地另有一条 `todayGranted(bills)` 从 `biz_type === "daily_grant"` 的流水里判。 —— ⚠️ 同样被 E-041 更正：`granted` 单独不可作判据，`todayGranted` 必须走 `type=income` 且判 `created_at`。
 
 ---
 
@@ -838,6 +838,157 @@ RSC 流里的 `notFound` 是 Next.js 的 404 表示 —— **坐实是路由不�
 
 ---
 
+## E-041 · `granted:false` **不等于**"今日已领"；签到判定必须以 `type=income` 流水为准（2026-11-13 实测）
+
+E-036 的结论有一半是错的。用户报障：插件号池里两个账号都显示绿色「今日已签」，但积分一分没到账，直到他手动打开官方客户端才真的收到 300 分。
+
+### 真网关实测
+
+| 请求 | 结果 |
+| --- | --- |
+| `POST /api/web/desktop/v1/login/points/grant`（`7b86c892...`，任意头组合） | 恒 **200** `{"code":0,"message":"success","data":{"granted":false,"popup":null}}`，**前后余额不变（250 → 250），流水无新增** |
+| 同上，`f575c172...`（今天真领过 300） | 同样 **200 `granted:false`** |
+
+→ **`granted:false` 是双义的**：既可能是"今天已领"，也可能是"本次不满足发放条件"。只看这一个字段**无法区分**。E-036 里"幂等 / 今日已领"的说法只在后者为假时成立。
+
+### 推翻"老账号从没领过"的错误结论
+
+`GET /api/web/points/v2/bills` 的 `type` **合法取值只有 `all` / `expense` / `income`**（传 `grant`、`daily_grant`、`reward_grant` 一律 400 `params_invalid_error`）。
+
+- `type=all`（以及 `type=expense`）在 `7b86c892...` 上返回的 100 条**全部**是 `biz_type:"desktop"`（对话扣分 -1/条），`has_more:true` —— 于是"翻 100 条没看到 `daily_grant`"会得出**完全错误的结论**。
+- `type=income` 只有 **14 条**，`has_more:false`，一眼看到真相：
+
+```
+2026-11-11T08:36:21+08:00  daily_grant   300
+2026-11-10T06:03:31+08:00  daily_grant   300
+2026-11-09T08:30:52+08:00  daily_grant   300
+2026-11-08T14:31:43+08:00  daily_grant   300
+2026-11-07T08:14:49+08:00  daily_grant   300
+2026-11-06T09:20:25+08:00  daily_grant   300
+2026-11-05T15:56:46+08:00  reward_grant 1500  使用体验补偿积分
+2026-11-05T08:33:17+08:00  daily_grant   300
+2026-11-04T13:33:50+08:00  daily_grant   300
+2026-11-04T13:33:50+08:00  reward_grant 3000  桌面端登录奖励
+2026-11-03T00:00:00+08:00  daily_grant   300
+2026-11-02T23:16:01+08:00  reward_grant 3000  移动端登录奖励
+2026-11-02T23:15:59+08:00  daily_grant   300
+2026-11-02T23:15:40+08:00  reward_grant 3000  新人注册礼包
+```
+
+**11-12、11-13 两天缺失** —— 正是用户说的"显示已签、实际没入账"。
+
+### `grant_at` 是账期零点，`created_at` 才是真实发放时刻
+
+上面每条的 `grant_at` 都恒为当天 `00:00:00+08:00`，而 `created_at` 是 08:36 / 06:03 / 08:30 这样的真实时刻（用户什么时间打开就什么时间发）。`f575c172...` 今天那条的 `created_at` 是 **`2026-11-13T09:41:16+08:00`**，与用户"打开官方客户端那一刻才送 300 分"的描述**秒级吻合**。
+
+→ 用 `grant_at` 判"今天领没领"会**永远命中今天**（因为它是零点，任何一天的 `grant_at` 都能被算成"当天零点"），必须改用 `created_at`。
+
+### 分页也没那么听话
+
+`bills` 的 `data` 结构是 `{items, has_more, next_cursor}`（**没有 total**）。把 `next_cursor` 塞进 `paging.cursor` 会**重复返回同一页**（100 条 `bill_id` 完全一致）。`paging.offset=N` 在有数据时可用，`offset=100` 返回空 `items`。**结论：别指望翻页找发放记录，直接按 `type=income` 分流。**
+
+### 发放开关仍未逆出（但不需要）
+
+为了让 `grant` 返回 `granted:true`，穷举过：`x-client-device-id`（含官方真实 `0bbdf36a-...`）、`x-client-version`（v1.0.35 / v1.1.9 / v1.2.1）、`x-client-platform`（desktop-windows / desktop-mac / web）、`x-org-code`（空串 / 省略）、`origin`+`referer`、JSON body、大小写头名、`/auth/v1/iam/confirm` 换来的 cookie —— **全部 `granted:false`**。
+
+设备绑定也确实能做成：`POST /api/web/auth/v1/devices_current_bind`（body 含 `client_device_id` / `client_platform` / `client_version` / `device_name` / `os` / `os_version` / `application`）→ 200 返回 `device_id` `dev65f6cb...` / `session_id` `web66008c...` / `trusted_device:true`，幂等；`POST /api/web/auth/v1/devices_current_heartbeat` → 200。绑定后 `GET /api/web/auth/v1/user_info` 里 `trusted_device` 已是 `bound:true, trusted:true, needs_relogin:false` —— **但 grant 依旧 `granted:false`**。绑定不是开关。
+
+`desktop/v1/conversation-relay/connect-ticket` 倒是给了旁证：未绑定时 400 `200811 device_bind_required`，绑定后 403 `200813 device_link_required`（"desktop requires active mobile device link"）—— 那是另一条链路（桌面↔移动配对），与积分无关。
+
+### 对本项目的意义
+
+1. **判定依据换成流水**：`fetchBills()` 加 `type` 参数，签到判定走 `type=income`；`todayGranted()` 判 `createdAt` 而非 `grant_at`。
+2. **`granted:false` 后必须回查**：写完立刻重拉 income，有当天 `daily_grant` → 「今日已签」；没有 → 新增 `missing` 状态，显示橙色「今日未发放」并提示"需在官方客户端登录一次"。三态（`already` / `granted` / `missing`）必须分开。
+3. **官方文案佐证**：asar 里 `billDescription.notLoggedIn = "当日未登录"`、`dailyGrantRule = "每日积分每天 00:00 发放，默认当日 24:00 清零，当天登录后有效期延长至 7 天。"` —— 官方自己就是"不登录 = 不发/不延长"。
+
+---
+
+## E-042 · 每日 300 分只能由**官方客户端启动**触发；纯 HTTP 打 `points/grant` 永远不会 `granted:true`（2026-11-14 实测）
+
+用户 m09690 报："插件两个账号都提示需要打开客户端才能签到。但如果我打开客户端，就不需要这个插件的一键签到功能了呀。"
+
+这句话把问题从"文案对不对"变成了一个工程问题：**不打开客户端，能不能真拿到那 300 分？** 下面是完整取证，结论是**不能**，但可以**代用户启动一次客户端**。
+
+### 一、先说一个已经作废的结论（重要，别再踩）
+
+2026-11-14 08:2x–08:5x 之间跑过 **6 类共 30+ 组**请求变体（请求头 4 种 / UA 内 `Raccoon-*` 3 种 / Origin+Referer+sec-fetch / body 4 种 / device id 4 种 / platform+version / 30 个候选端点枚举），**全部返回 `granted:false`**，当时据此写下"头、cookie、device、body 都不是判别项；端点本身不发放"。
+
+**这个结论是错的，因为实验时段选错了。** 复核流水（`.tmp/check-conf.mjs`）：
+
+```
+7b86c89281dbdf94  src=browser | today grants: 1 | 2026-11-14T07:57:22+08:00 daily_grant 300
+f575c172e25522f2  src=desktop | today grants: 1 | 2026-11-14T07:58:48+08:00 daily_grant 300
+```
+
+两个号当天 **07:57 / 07:58 就已经到账**（＝用户早上打开官方客户端那一刻），而那 30+ 组实验全跑在 **08:2x 之后**——`granted:false` 只是正确回答了"今天已经领过了"。
+
+> **教训（写进规矩）**：`points/grant` 的任何变体实验都必须在「当天尚未发放」的时间窗内做（北京时间 00:00 之后、当天第一次启动客户端之前）。否则任何变体都只会得到 `false`，看起来像"参数不对"，实际是"今天已领"。**先查 `type=income` 流水确认今天没发过，再做实验。**
+
+### 二、真正稳定的事实：启动 → 到账的时间对齐
+
+`~/.office-raccoon/logs/raccoon.log` 里 `[desktop-client] startup` 与 `GET /api/web/points/v2/bills?type=income` 的 `created_at` 逐条对齐：
+
+| 客户端启动 | 流水 `created_at` | 差 |
+| --- | --- | --- |
+| `2026-11-13 09:41:09` | `09:41:16` | **+7s** |
+| `2026-11-13 15:02:34` | `15:02:53` | **+19s** |
+| `2026-11-14 07:57:18` | `07:57:22` | **+4s** |
+
+另外 `2026-11-12 00:00:00`（整点零秒）那一笔三个号都有 → **服务端也会自己批量发**，只是不由我们触发。
+
+### 三、`fetchWithAuth` 源码证明：请求里没有我们没复制的东西
+
+asar（单文件 336,918,710 字节，`base = 8 + headerSize = 5,502,120`）里 `ApiClient.createHeaders()` 全文只有：
+
+```js
+let e = { "Content-Type": "application/json" };
+let t = tokenAdapter.getToken();  t && (e.Authorization = `Bearer ${t}`);
+let r = runtimeAdapter.getOrgCode();  r && (e["X-Org-Code"] = r);
+o?.platform && (e["X-Client-Platform"] = o.platform);
+o?.version  && (e["X-Client-Version"]  = o.version);
+o?.deviceId && (e["X-Client-Device-ID"] = o.deviceId);
+return headerAdapter.getHeaders?.({ headers: e }) ?? e;
+```
+
+`fetchWithAuth()` 主体（offset 199283766）在 fetch 之前只多做三件与我们无关的事：`getRequestSession().assertCurrent()`、`refreshTokenIfNeeded()`（提前 300s）、`credentials: "include"`。**没有任何 HMAC / 时间戳 / 设备证书 / 进程签名。**
+
+### 四、被逐一排除的五条路
+
+| 假设 | 实测 | 结论 |
+| --- | --- | --- |
+| 缺 cookie | `user-data/Network/Cookies` 只有一条 `.mmstat.com/cna`；`Partitions/raccoon-browser-*/Network/Cookies` **0 条**。客户端用 Bearer 而非 cookie | ✗ |
+| device id 绑定 | stored / fresh / 缺失 / macos 四种 × 2 号 = 8 组，全 `false` | ✗ |
+| 静默启动开关 | `--hidden` 24 处**全是 react-pdf-viewer 的 CSS 类名**；`--silent` 零命中；`openAtLogin` 只是开机自启；`second-instance` 只 dispatch callback URL | ✗ |
+| 环境变量换 profile | `BOX_AGENT_CONFIG_DIR` 指向临时目录后，`ready` 行仍是 `"profile":"C:\\Users\\Administrator\\.office-raccoon"` —— 该变量只影响 box-agent 子运行时 | ✗ |
+| 自定义协议传账号 | `raccoon://` **零命中**；`setAsDefaultProtocolClient` 4 处全是授权码回调 | ✗ |
+
+此外：`GET /api/web/points/v2/balance` → **404**（正确路径是 `/points/v1/balance`）；`/api/web/auth/v1/mp/devices_current_bind`、裸 `/api/web/points` 均 **404**；30 个候选发放端点里只有 `/api/web/desktop/v1/login/points/grant` 存在（GET 404，只收 POST）。
+
+### 五、唯一可行的产品路径：代用户启动一次官方客户端
+
+已验证（`.tmp/probe-spawn.mjs`）：
+
+```js
+spawn("C:\\Program Files\\@raccoonoffice-desktop\\商汤小浣熊.exe", [], {
+  detached: true, stdio: "ignore", env /* 必须先 delete env.ELECTRON_RUN_AS_NODE */,
+});
+```
+
+日志 157,886 → 161,387 字节，新增 `startup { version: '1.1.9' }` / `browser connector daemon started` / `ready {...}` / `catalog response status:200`，进程 24416 + 8 个 helper。
+
+- **必须清 `ELECTRON_RUN_AS_NODE`**：DSH 宿主把它设成 `1`，不清的话 exe 退化成 Node 解释器，静默退出（devlog 2026-11-13 已记同一坑）。
+- **客户端已在跑时这次 spawn 会立刻退出**（`requestSingleInstanceLock` 失败 → `app.exit(0)`，不弹提示不写日志）—— 这是正常行为，不是失败。
+- **只能对客户端当前登录的那个账号有效**。要换号必须改写 `~/.office-raccoon/agent/config/auth.json`，那是 ADR-0008 明令的只读边界（2026-11-14 做过实验并完整回滚，未做功能）。
+
+### 对本项目的意义
+
+1. **`pool-checkin` 保留**：它是只读判定 + 幂等写，能如实报「今日已签 / 已签到 / 今日未发放」。
+2. **新增 `pool-checkin-client`**：用户显式点击 → 先查谁已到账（已到账就不弹窗）→ 没到账才 spawn → 等 4 秒 → 每 2.5 秒轮询 `type=income` 共 45 秒 → 到账的升为 `granted`，非客户端账号明确写「这个号不是客户端当前登录的账号；要它到账得在官方客户端里登录一次」。
+3. **默认不自动 spawn**：拉起一个带窗口的桌面程序必须是用户显式动作，文案要写清"会打开小浣熊客户端"。
+4. **状态语义**：`missing`（今日未发放）现在有明确的可执行下一步，而不是一句没有出路的"请打开客户端"。
+
+---
+
 ## 待补的实测
 
 | # | 内容 | 状态 |
@@ -853,6 +1004,8 @@ RSC 流里的 `notFound` 是 Next.js 的 404 表示 —— **坐实是路由不�
 | E-018 | 图片：base64 vs URL | ✅ 已实测：**两种都支持**，裸 base64 会被当 URL |
 | E-019 | 413 的真实阈值 | ✅ 已实测：**约 3.0001 MiB，且返回 400 不是 413** |
 | E-040 | `/login/mp` 与官方换账号路径 | ✅ 已实测：`/login/mp` **恒 404**，官方走 `/authorize` + loopback（见上） |
+| E-041 | `granted:false` 到底是不是"今日已领" | ✅ 已实测：**不是**。双义，必须回查 `type=income` 流水才能定案；`grant_at` 是账期零点，判今天要用 `created_at` |
+| E-042 | 不打开官方客户端能否真拿到每日 300 分 | ✅ 已实测：**不能**。`points/grant` 只在客户端进程内返回 `granted:true`，请求侧无任何可复制成分；唯一可行路径是代用户启动一次客户端（见上） |
 
 **已无待补项。** 下一批实测只在上游行为变化时才有意义（例如网关改了目录字段、改了体积上限、或真的撞到 200429 限流帧）。
 

@@ -49,6 +49,16 @@ import { toDescriptors, type ModelDescriptor } from "../provider/roster.js";
 import { FALLBACK_MODELS } from "../provider/fallback-roster.js";
 import { fetchCatalog, flattenCatalog } from "../protocol/catalog.js";
 import { readDesktopAuth, type DesktopAuth } from "../protocol/desktop-auth.js";
+import {
+  CLIENT_GRANT_POLL_MS,
+  CLIENT_GRANT_WAIT_MS,
+  CLIENT_STARTUP_GRACE_MS,
+  findDesktopClient,
+  launchDesktopClient,
+  sleep,
+  type DesktopClientPath,
+  type LaunchResult,
+} from "../protocol/desktop-client.js";
 import { fetchBalance, fetchBills, grantDaily, todayGranted } from "../protocol/points.js";
 import { applyThinking, chatStream, jwtClaims, principalOf, sessionIdFor } from "../protocol/chat.js";
 import { renderQrSvg } from "../protocol/qr.js";
@@ -99,6 +109,16 @@ export interface HostOptions {
    * 自己机器上真实登录着的客户端凭据（否则"未登录"这条断言永远失败）。
    */
   desktopHome?: string;
+  /**
+   * 找官方客户端可执行文件。默认走 `findDesktopClient()`。
+   *
+   * 只为冒烟/单测注入 —— 否则"代启动签到"这条链路的每一段都要真的弹一个窗口。
+   */
+  findClientImpl?: () => DesktopClientPath | undefined;
+  /** 启动官方客户端。默认 `launchDesktopClient()`。只为测试注入。 */
+  launchClientImpl?: (path: string) => LaunchResult;
+  /** 等待。默认 `sleep()`。只为测试注入（让"轮询 45 秒"在测试里变成 0）。 */
+  sleepImpl?: (ms: number) => Promise<void>;
 }
 
 /** 把 fallback 名册转成与目录同形状的对象，供"未登录时也要有列表"使用。 */
@@ -138,6 +158,9 @@ export class RaccoonHost {
   private readonly logger: Logger;
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
+  private readonly findClientImpl: () => DesktopClientPath | undefined;
+  private readonly launchClientImpl: (path: string) => LaunchResult;
+  private readonly sleepImpl: (ms: number) => Promise<void>;
 
   private readonly loginFlow: LoginFlow;
   private readonly publisher: Publisher;
@@ -203,6 +226,9 @@ export class RaccoonHost {
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.findClientImpl = options.findClientImpl ?? (() => findDesktopClient());
+    this.launchClientImpl = options.launchClientImpl ?? ((path) => launchDesktopClient({ path }));
+    this.sleepImpl = options.sleepImpl ?? sleep;
 
     this.publisher = new Publisher({
       llm: options.llm,
@@ -394,7 +420,7 @@ export class RaccoonHost {
   /**
    * 全部 action 的唯一入口。
    *
-   * 十八个 `case`、十六个 action 名（`set-setting` 与 `set-enabled` 同体）。
+   * 十九个 `case`、十七个 action 名（`set-setting` 与 `set-enabled` 同体）。
    * 任何一个 action 都不该让宿主进程崩 —— 全部包在 try 里，错误变成
    * `{ok:false, error}`。UI 直接把 error 显示出来。
    *
@@ -462,6 +488,8 @@ export class RaccoonHost {
           return await this.actionPoolRemove(body);
         case "pool-checkin":
           return await this.actionPoolCheckin();
+        case "pool-checkin-client":
+          return await this.actionPoolCheckinClient();
         case "pool-test":
           return await this.actionPoolTest(body);
         case "set-setting":
@@ -805,7 +833,8 @@ export class RaccoonHost {
     const balance = await fetchBalance(token, this.fetchImpl);
     let dailyGranted: boolean | null = null;
     try {
-      const bills = await fetchBills(token, this.fetchImpl, 50);
+      // `type=income` 才能看到发放记录；`all` 会被消费流水挤满（E-041）。
+      const bills = await fetchBills(token, this.fetchImpl, 50, "income");
       dailyGranted = todayGranted(bills, new Date(this.now())) !== undefined;
     } catch {
       // 流水拿不到不影响余额展示。
@@ -1296,16 +1325,29 @@ export class RaccoonHost {
    * 为什么含未启用的：签到是"把这个号今天该拿的拿到"，与"要不要拿它去服务"
    * 是两件事。用户把号加进池就是想管它。
    *
-   * 三条纪律（照 workbuddy 的教训）：
+   * 四条纪律（照 workbuddy 的教训）：
    * 1. **先查后写**：`granted:false` 幂等是上游行为不是契约，能不打就不打。
    * 2. **单个失败不中断整批**：一个号挂了不能让后面的号签不到。
    * 3. **与 `poolEnabled` 无关**：关掉自动换号不等于不让签到。
+   * 4. **到没到账只认流水，不认 `granted`**（E-041）。见下。
+   *
+   * ## 为什么 `granted` 不再直接决定展示（E-041，2026-11-13）
+   *
+   * 旧实现在 `grant.granted === false` 时直接落 `already`，UI 渲染成绿色
+   * 「今日已签」。而实测里 `granted:false` 有**两种**完全不同的含义：
+   *
+   * - 今天已经领过了（真的没什么可做）；
+   * - 这次请求根本不满足发放条件（**一分没给**，但接口照样 200 + `false`）。
+   *
+   * 用户看到的就是"显示已签、实际未入账"。区分它们只有一个可靠来源：
+   * `type=income` 的流水里当天有没有 `daily_grant`。所以现在写请求之后
+   * **必须回查流水**，查不到就如实报 `missing`（「今日未发放」）。
    */
   private async actionPoolCheckin(): Promise<ActionResult> {
     if (this.accounts.length === 0) {
       return { ok: false, error: "池里还没有账号。", pool: this.poolSnapshot(), results: [] };
     }
-    const results: Array<{ id: string; result: "already" | "granted" | "error"; message?: string }> = [];
+    const results: Array<{ id: string; result: "already" | "granted" | "missing" | "error"; message?: string }> = [];
     let touched = false;
     // 这一轮要不要把测量结果落盘。签到是**用户主动**发起的、每天一次的动作，
     // 它拿到的失败信号比对话中途的 `onResponse` 更可信（后者可能是上游抖动）：
@@ -1317,7 +1359,9 @@ export class RaccoonHost {
       try {
         let already = false;
         try {
-          const bills = await fetchBills(account.token, this.fetchImpl, 20);
+          // 必须 `type=income`：`all` / `expense` 的首页会被 -1 分/条的 desktop
+          // 消费流水挤满，发放记录一条都看不到（E-041 实测 100/100 全是消费）。
+          const bills = await fetchBills(account.token, this.fetchImpl, 20, "income");
           already = todayGranted(bills, new Date(this.now())) !== undefined;
         } catch {
           // 流水拿不到不算"已签"，继续走写接口 —— 宁可多打一次也别漏签。
@@ -1329,7 +1373,27 @@ export class RaccoonHost {
         }
         const grant = await grantDaily(account.token, this.fetchImpl);
         touched = true;
-        results.push({ id, result: grant.granted ? "granted" : "already" });
+        // `granted` 只说明"上游认为它发了"，不说明"账上真有"。回查流水定案。
+        // 回查失败（网络抖动）时保守地按 `granted` 展示：至少别把真发了的说成没发。
+        let landed: boolean | undefined;
+        try {
+          const after = await fetchBills(account.token, this.fetchImpl, 20, "income");
+          landed = todayGranted(after, new Date(this.now())) !== undefined;
+        } catch {
+          landed = undefined;
+        }
+        if (landed === true) {
+          results.push({ id, result: "granted" });
+        } else if (landed === false) {
+          // 接口说成功/没成功都无所谓 —— 流水里今天没有 `daily_grant`，就是没到账。
+          results.push({
+            id,
+            result: "missing",
+            message: grant.granted ? "接口称已发放，但流水里没有记录" : "上游未发放（需在官方客户端登录一次）",
+          });
+        } else {
+          results.push({ id, result: grant.granted ? "granted" : "missing", message: "流水回查失败，按接口结果展示" });
+        }
         // 领到了就刷新这个号的余额读数，下次选号排序用得上。
         const balance = await fetchBalance(account.token, this.fetchImpl).catch(() => undefined);
         if (balance !== undefined) {
@@ -1367,6 +1431,7 @@ export class RaccoonHost {
       total: results.length,
       granted: results.filter((r) => r.result === "granted").length,
       already: results.filter((r) => r.result === "already").length,
+      missing: results.filter((r) => r.result === "missing").length,
       failed: results.filter((r) => r.result === "error").length,
     });
     if (measured) {
@@ -1382,6 +1447,149 @@ export class RaccoonHost {
       this.syncPublisher();
     }
     return { ok: true, pool: this.poolSnapshot(), results };
+  }
+
+  /**
+   * 代用户启动一次官方客户端，等它把今天那笔 300 分发下来。
+   *
+   * ## 为什么需要这个动作（E-042，2026-11-14）
+   *
+   * `POST /api/web/desktop/v1/login/points/grant` 手工打，无论怎么拼请求头、
+   * UA、cookie、device-id、body，返回永远是 `granted:false`；而官方客户端
+   * 启动后 4~19 秒，`?type=income` 流水里就会多一条 `daily_grant 300`。
+   * 差别不在请求里 —— 在"这次发放由谁触发"。
+   *
+   * 所以能做的只有一件事：**把用户已经装好的那个程序启动一次**。这与用户
+   * 自己双击桌面图标等价，不写任何官方文件（ADR-0008 的只读边界仍成立）。
+   *
+   * ## 三条界面约定
+   *
+   * 1. **必须由用户点击**：拉起一个带窗口的桌面程序是人同意的动作，绝不在
+   *    `bootstrap` / 定时任务里偷偷做。
+   * 2. **只对客户端当前登录的那个号有效**：客户端用 `~/.office-raccoon/agent/
+   *    config/auth.json` 里的账号发分。别的号要换客户端登录 —— 而那需要改
+   *    `auth.json`，是明令禁止的越界写。所以这里如实按号回报。
+   * 3. **失败也要落到界面上**：找不到 exe / 启动报错 / 等到超时，都给一句话。
+   *
+   * 客户端已经在跑的时候这次 spawn 会立刻退出（Electron 单实例锁），那不是
+   * 失败 —— 已经在跑的那个实例该发的早就发过了，轮询照样能查到。
+   */
+  private async actionPoolCheckinClient(): Promise<ActionResult> {
+    const targets = this.checkinClientTargets();
+    if (targets.length === 0) {
+      return { ok: false, error: "没有可签到的账号：号池是空的，当前也没有登录。", results: [] };
+    }
+
+    // 已经到账的号不必为它启动客户端。全部到账就直接返回，别无谓地弹窗。
+    const landed = new Set<string>();
+    await this.pollCheckinLanding(targets, landed, 1);
+
+    const found = this.findClientImpl();
+    let launched = false;
+    let launchNote: string | undefined;
+    if (found === undefined) {
+      launchNote = "没找到小浣熊客户端。装过的话请确认安装位置；没装就只能等上游自己发。";
+    } else if (landed.size < targets.length) {
+      const launch: LaunchResult = this.launchClientImpl(found.path);
+      if (launch.ok) {
+        launched = true;
+        this.logger.info("pool/client-launch", {
+          path: found.path,
+          pid: launch.pid ?? 0,
+          stripped: launch.strippedEnv.join(","),
+        });
+        // 客户端自己 ready 大约 3~4 秒，等它把 startup 那段跑完再开始查流水。
+        await this.sleepImpl(CLIENT_STARTUP_GRACE_MS);
+        await this.pollCheckinLanding(targets, landed, CLIENT_GRANT_WAIT_MS / CLIENT_GRANT_POLL_MS);
+      } else {
+        launchNote = `启动小浣熊客户端失败：${launch.error ?? "未知原因"}`;
+        this.logger.error("pool/client-launch-failed", { path: found.path, message: launch.error ?? "-" });
+      }
+    } else {
+      launchNote = undefined;
+    }
+
+    const results = targets.map((target) =>
+      landed.has(target.id)
+        ? { id: target.id, result: "granted" as const }
+        : {
+            id: target.id,
+            result: "missing" as const,
+            message:
+              target.kind === "current"
+                ? "客户端已启动但流水里仍没有今天的发放，请稍后重试。"
+                : "这个号不是客户端当前登录的账号；要它到账得在官方客户端里登录一次。",
+          },
+    );
+    const granted = results.filter((r) => r.result === "granted").length;
+    this.logger.info("pool/checkin-client", {
+      launched: launched ? 1 : 0,
+      total: results.length,
+      granted,
+      missing: results.length - granted,
+    });
+
+    if (granted > 0) {
+      // 到账了余额就变了，让界面上的数字跟着动。
+      this.quotaCache.clear();
+      void this.refreshQuota({ force: false }).catch(() => undefined);
+      this.syncPublisher();
+    }
+
+    return {
+      ok: true,
+      launched,
+      client: {
+        path: found?.path ?? "-",
+        launched,
+        ...(launchNote === undefined ? {} : { note: launchNote }),
+      },
+      pool: this.poolSnapshot(),
+      results,
+    };
+  }
+
+  /** 代启动签到要盯的账号：池成员 + 当前账号（按 token 去重）。 */
+  private checkinClientTargets(): Array<{ id: string; token: string; kind: "pool" | "current" }> {
+    const targets: Array<{ id: string; token: string; kind: "pool" | "current" }> = [];
+    const seen = new Set<string>();
+    for (const account of this.accounts) {
+      if (seen.has(account.token)) continue;
+      seen.add(account.token);
+      targets.push({ id: account.id, token: account.token, kind: "pool" });
+    }
+    const current = this.activeToken();
+    if (current !== undefined && !seen.has(current)) {
+      targets.push({ id: "current", token: current, kind: "current" });
+    }
+    return targets;
+  }
+
+  /**
+   * 查一轮（或多轮）流水，把"今天确实有 `daily_grant`"的号记进 `landed`。
+   *
+   * `rounds <= 1` 时只查一遍不加延时 —— 用于"启动客户端之前先看谁已经到账"。
+   */
+  private async pollCheckinLanding(
+    targets: Array<{ id: string; token: string }>,
+    landed: Set<string>,
+    rounds: number,
+  ): Promise<void> {
+    const total = Math.max(1, Math.ceil(rounds));
+    for (let round = 0; round < total; round += 1) {
+      for (const target of targets) {
+        if (landed.has(target.id)) continue;
+        try {
+          // 与 `actionPoolCheckin()` 同一理由：必须 `type=income`（E-041）。
+          const bills = await fetchBills(target.token, this.fetchImpl, 20, "income");
+          if (todayGranted(bills, new Date(this.now())) !== undefined) landed.add(target.id);
+        } catch {
+          // 查不到就当没到账，下一轮再试。全程失败就是"没到账"，如实报。
+        }
+      }
+      if (landed.size >= targets.length) return;
+      if (round + 1 < total) await this.sleepImpl(CLIENT_GRANT_POLL_MS);
+    }
   }
 
   /**

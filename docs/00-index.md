@@ -104,7 +104,7 @@
 
 1. **`/login/mp` 已在服务端下线**（E-040）：Web auth 扫码（协议 B）恒 404，用户微信扫完只会看到「二维码已过期或已被使用」。**加号主路线已改成浏览器 loopback**（ADR-0012 / `protocol/loopback.ts` / `pool-add-browser`），扫码降为备用（IAM 小程序码未受影响）。这条不是我们的 bug，是上游行为变更。
 2. **浏览器登录的"真的登进去"这一段没人跑过**：验过起服务、URL 形状、三条拒收判据（错 state / 错路径 / 假 code），但**"用户在浏览器里真的登录 → 回调带回真 code → 换到真 token → 进池"整段未实测**。同样，扫码登录（协议 A）也从没被真人用手机扫过一次。
-3. **号池签到只验过"幂等返回 false"**：2026-11-11 实测当日已领时返回 `{"code":0,"data":{"granted":false}}`，**没验过真的领到 `granted:true`**（需要等到次日北京零点后）。`pool-checkin` 整批流程未在真宿主跑过。
+3. **号池签到已改为「以流水为准」**（E-041，2026-11-13）：`granted:false` **不是**"今日已领"，是双义（已领 / 本次不满足条件），必须回查 `type=income` 流水；`grant_at` 是账期零点不能判今天，要判 `created_at`。修复后三态：`already`（今日已签）/ `granted`（已签到）/ `missing`（今日未发放，橙色，提示去官方客户端登录一次）。**仍未验过 `granted:true` 长什么样**（上游只在官方客户端内嵌网页里发放，穷举头组合与设备绑定都拿不到 `true`）。
 4. **首字节 60s 超时的落地差距**：`FIRST_BYTE_TIMEOUT_MS = 60_000` 写在协议层，但真链路走 `PiAiAdapter` 时生效的是 `streamIdleTimeoutMs = 300_000`（帧间 idle）。见 [02-data-flow.md §超时与重试](02-design/02-data-flow.md)。
 
 **已收口的实测**（不再需要回来确认）：
@@ -114,7 +114,8 @@
 | E-018 图片 | URL 与 `data:` base64 **都支持**；裸 base64 会被当 URL 去下载 |
 | E-019 体积上限 | 约 **3.0001 MiB**（3,145,650 ± 50 字节），**返回 400 不是 413** |
 | E-037 token 续期 | 端点存在、字段名 `token`、格式不可猜；**refresh 会 rotate → 不做自动续期** |
-| E-036 签到 | `POST /api/web/desktop/v1/login/points/grant`（无 body），幂等 |
+| E-036 签到 | `POST /api/web/desktop/v1/login/points/grant`（无 body），幂等。**`granted:false` ≠ 今日已领**（E-041 更正），判据是 `type=income` 流水 + `created_at` |
+| E-041 签到判定 | `granted:false` 双义；`type` 合法值只有 `all`/`expense`/`income`，判定必须用 `income`；`grant_at` 是账点零点、`created_at` 才是发放时刻；`next_cursor` 无法当 cursor 用 |
 | E-038 设备身份 | `X-Client-Device-ID` 是唯一设备身份头 |
 | E-039 倍率 | 真实倍率看 `billing_effective_multiplier`，`billing_multiplier` 是标价 |
 | E-040 扫码链路 | `/login/mp` **恒 404**（路由已下线）；官方换账号走 `/authorize` + loopback；`login_with_authorization_code` 对假 code → 400/200035 |

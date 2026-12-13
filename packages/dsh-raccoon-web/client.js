@@ -38,7 +38,7 @@
      * 构建标记。必须与宿主 src/build.ts 的 BUILD 一致 ——
      * 不一致就说明浏览器加载的是缓存的旧脚本。
      */
-    var BUILD = '2026-11-12T02:05';
+    var BUILD = '2026-11-14T09:45';
 
     /** provider id。宿主用同一个值注册，这里只用来判断"当前选的是不是我"。 */
     var PROVIDER_ID = 'raccoon-web';
@@ -174,7 +174,11 @@
         poolCoolUntil: '冷却到 {time}',
         poolCheckinAlready: '今日已签',
         poolCheckinGranted: '已签到',
+        poolCheckinMissing: '今日未发放',
         poolCheckinFailed: '签到失败',
+        poolCheckinClient: '打开客户端签到',
+        poolCheckinClientBusy: '正在启动客户端…',
+        poolCheckinClientHint: '每日积分只能由官方客户端自己领取。点这个会帮你把小浣熊客户端打开一次，到账后自动确认。只对客户端当前登录的那个号有效。',
         poolAddHint: '新加进来的账号默认不启用，勾上才会被拿去发请求。',
         poolImportOk: '已导入客户端账号。',
         poolAddBrowser: '浏览器登录',
@@ -311,7 +315,11 @@
         poolCoolUntil: 'cooling until {time}',
         poolCheckinAlready: 'already done today',
         poolCheckinGranted: 'granted',
+        poolCheckinMissing: 'not granted today',
         poolCheckinFailed: 'failed',
+        poolCheckinClient: 'Open the app to claim',
+        poolCheckinClientBusy: 'Starting the app…',
+        poolCheckinClientHint: 'The daily points can only be claimed by the official desktop app itself. This opens it once and confirms automatically. Only the account currently signed in there is affected.',
         poolAddHint: 'A newly added account starts disabled; tick it before it can serve requests.',
         poolImportOk: 'Desktop account imported.',
         poolAddBrowser: 'Sign in with browser',
@@ -1203,6 +1211,9 @@
             setMessage(undefined);
             // 新一轮签到开始就清掉上一轮的结果，否则失败的号会一直挂着红字。
             if (action === 'pool-checkin') setCheckins({});
+            // 代启动客户端签到会跑几十秒（等客户端起来 + 轮询到账），
+            // 上一轮的红字留着只会让人以为这次也失败了。
+            if (action === 'pool-checkin-client') setCheckins({});
             setBusy(action + (body !== undefined && body.id !== undefined ? ':' + body.id : ''));
             void act(action, body).then(function (result) {
                 setBusy('');
@@ -1215,13 +1226,17 @@
                 if (action === 'pool-add-start') {
                     setPendingQr(result.login === undefined ? undefined : result.login);
                 }
-                if (action === 'pool-checkin' && Array.isArray(result.results)) {
+                if ((action === 'pool-checkin' || action === 'pool-checkin-client') && Array.isArray(result.results)) {
                     var next = {};
                     for (var i = 0; i < result.results.length; i += 1) {
                         var item = result.results[i];
                         if (item !== undefined && typeof item.id === 'string') next[item.id] = item;
                     }
                     setCheckins(next);
+                }
+                if (action === 'pool-checkin-client' && result.client !== undefined && typeof result.client.note === 'string') {
+                    // 找不到 exe / 启动失败 / 部分号不归客户端管 —— 这些必须让用户看到。
+                    setMessage(result.client.note);
                 }
                 if (note !== undefined) setMessage(note);
             });
@@ -1284,18 +1299,31 @@
             var checkin = checkins[account.id];
             if (checkin !== undefined) {
                 var failed = checkin.result === 'error';
+                // 「未发放」既不是成功也不是失败：接口 200、流程走完，但账上一分
+                // 没进（E-041）。用橙色单独一档，用户一眼就能分出「签过了」和
+                // 「接口说签了、其实没到账」。
+                var missing = checkin.result === 'missing';
                 var label = checkin.result === 'granted'
                     ? t('poolCheckinGranted')
                     : checkin.result === 'already'
                         ? t('poolCheckinAlready')
-                        : t('poolCheckinFailed');
+                        : missing
+                            ? t('poolCheckinMissing')
+                            : t('poolCheckinFailed');
                 lines.push(h('div', {
                     style: {
                         fontSize: '11px',
-                        color: failed ? 'var(--dsh-danger, #d64545)' : 'var(--dsh-success, #2f9e44)',
+                        color: failed
+                            ? 'var(--dsh-danger, #d64545)'
+                            : missing
+                                ? 'var(--dsh-warning, #e08c00)'
+                                : 'var(--dsh-success, #2f9e44)',
                     },
                     'data-raccoon-checkin': account.id,
                 }, failed && checkin.message !== undefined ? label + ' · ' + String(checkin.message).split('\n')[0] : label));
+                if (missing && checkin.message !== undefined) {
+                    lines.push(h('div', { style: Object.assign({}, dimStyle, { fontSize: '11px' }) }, String(checkin.message)));
+                }
             }
             lines.push(h('div', { style: { display: 'flex', gap: '8px', marginTop: '2px' } },
                 h('button', {
@@ -1371,8 +1399,16 @@
                     style: buttonPrimaryStyle,
                     disabled: busy !== '' || accounts.length === 0,
                     onClick: function () { run('pool-checkin'); },
-                }, busy === 'pool-checkin' ? t('poolCheckinBusy') : t('poolCheckin'))),
+                }, busy === 'pool-checkin' ? t('poolCheckinBusy') : t('poolCheckin')),
+                h('button', {
+                    type: 'button',
+                    style: buttonStyle,
+                    title: t('poolCheckinClientHint'),
+                    disabled: busy !== '',
+                    onClick: function () { run('pool-checkin-client'); },
+                }, busy === 'pool-checkin-client' ? t('poolCheckinClientBusy') : t('poolCheckinClient'))),
             h('div', { style: Object.assign({}, dimStyle, { fontSize: '11px' }) }, t('poolAddHint')),
+            h('div', { style: Object.assign({}, dimStyle, { fontSize: '11px' }) }, t('poolCheckinClientHint')),
             browserActive
                 ? h('div', {
                     style: {

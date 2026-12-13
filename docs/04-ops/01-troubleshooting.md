@@ -538,17 +538,36 @@ node scripts/probe-gateway.mjs --from-profile
 
 ### 8.2 数字对但"今日已到账"判断错
 
-判定依赖 `GET /api/web/points/v2/bills?paging.limit=50&type=all` 里找 `biz_type === "daily_grant"` 且 `raccoonDay(grant_at) === 今天`（`Asia/Shanghai`）。
+判定依赖 `GET /api/web/points/v2/bills?paging.limit=50&type=income` 里找 `biz_type === "daily_grant"` 且 `raccoonDay(created_at) === 今天`（`Asia/Shanghai`）。
+
+**两个坑（E-041，2026-11-13 实测）**：
+
+1. **不能查 `type=all`**。`type=all` / `type=expense` 返回的都是 `biz_type:"desktop"` 的对话扣分流水，一天能有一百条，`daily_grant` 被挤到翻页之后 → 看起来"从来没发过"，实际是查错了池子。合法 `type` 只有 **`all` / `expense` / `income`**，签到必须用 `income`。
+2. **不能判 `grant_at`**。`grant_at` 恒为当天 `00:00:00+08:00`（账期零点），拿它判"今天"**永远命中**。真实发放时刻在 `created_at`（如 `2026-11-13T09:41:16+08:00`，就是用户打开客户端那一刻）。
 
 | 原因 | 检查 |
 | --- | --- |
-| `biz_type` 值变了 | 抓一份 bills 看实际值 |
+| `biz_type` 值变了 | `?type=income` 抓一份看实际值 |
+| 查了 `type=all` | 改 `type=income`，条数会从上百掉到十几条 |
+| 判了 `grant_at` | 改判 `created_at`；两者可能相差一整天 |
 | 时区算错 | PT-2 / PT-3 单测（`15:59Z` 应算今天、`16:00Z` 应算明天） |
-| 当天流水超 50 条 | 加大 `limit` |
+| 当天流水超 50 条 | 加大 `limit`（`income` 一般不会超） |
 
-### 8.3 界面上出现"签到"
+### 8.3 一键签到报「今日未发放」（橙色）
 
-**不应该出现**。这个小浣熊没有独立签到接口，每日积分是"当天首次带登录态打开网页时发放"。插件**只读不写，不代领**（[ADR-0006](../02-design/adr/0006-vision-detection-by-probe.md) 同族决策）。出现"签到"字样是文案 bug，改成"今日积分已到账 / 未到账"。
+**这是修复后的正确行为，不是 bug**（E-041）。上游 `grant` 返回 `granted:false` 时，插件会回查 `type=income` 流水：当天没有 `daily_grant` 就如实显示「今日未发放」，而不是像以前那样把 `granted:false` 当"今日已领"渲染成绿色「今日已签」。
+
+`granted:false` 是**双义**的：既可能"今天已经领过"，也可能"本次不满足发放条件"（上游要的是当天有效的桌面登录态，纯 API 调用拿不到）。
+
+| 现象 | 含义 | 处理 |
+| --- | --- | --- |
+| 绿色「今日已签」 | 流水里有当天 `daily_grant` | 真的到账了 |
+| 绿色「已签到」 | 接口说发了，且流水也查到了 | 真的到账了 |
+| 橙色「今日未发放」 | 流水里没有当天记录 | **打开一次官方客户端**（登录态齐全后上游才发），再点签到 |
+| 橙色 +「流水回查失败」 | 回查请求本身失败 | 看 `logs`，多半是网络或 token 问题 |
+| 红字「签到失败」 | 请求抛错 | 看 `error` 字段；401 = token 失效需重新登录 |
+
+> 历史注记：本节早先写的是"界面上不应该出现签到，插件只读不写、不代领"。该结论在 ADR 层面已被推翻 —— 号池现在确实有「一键签到」，会真的向 `desktop/v1/login/points/grant` 发写请求。
 
 ---
 
